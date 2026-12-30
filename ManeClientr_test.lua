@@ -955,7 +955,10 @@ local ROLE = {
 }
 
 function ROLE.of(player)
-    return ROLE.roles[player.Name:lower()] or ROLE.roles[player.DisplayName:lower()]
+    local r = ROLE.roles[player.Name:lower()] or ROLE.roles[player.DisplayName:lower()]
+    if r then return r end
+    if K.presenceUsers and K.presenceUsers[player.UserId] and ROLE.isOwner() then return K.USER_ROLE end
+    return nil
 end
 
 function ROLE.isOwner()
@@ -1303,8 +1306,9 @@ local function updateESPData(player, char, parts, blocks)
     local hp = char:GetAttribute("Health")
     local absorb = char:GetAttribute("Absorption") or 0
     local kill = espKill(char, parts, hp, absorb)
-    if hp ~= parts.hp or absorb ~= parts.absorb or blocks ~= parts.blocks or kill ~= parts.kill or parts.heartOpt ~= K.esp.hearts then
-        parts.hp, parts.absorb, parts.blocks, parts.kill, parts.heartOpt = hp, absorb, blocks, kill, K.esp.hearts
+    local wlNow = K.isWL and K.isWL(player) or false
+    if hp ~= parts.hp or absorb ~= parts.absorb or blocks ~= parts.blocks or kill ~= parts.kill or parts.heartOpt ~= K.esp.hearts or parts.wl ~= wlNow then
+        parts.hp, parts.absorb, parts.blocks, parts.kill, parts.heartOpt, parts.wl = hp, absorb, blocks, kill, K.esp.hearts, wlNow
         setHearts(parts, hp)
         local text = char:GetAttribute("DisplayName") or player.Name
         if type(hp) == "number" and K.esp.hearts then
@@ -1320,6 +1324,9 @@ local function updateESPData(player, char, parts, blocks)
         end
         if kill then
             text = text .. ' <font color="#ff4040">KILL</font>'
+        end
+        if wlNow then
+            text = text .. ' <font color="#55ff77">[WL]</font>'
         end
         parts.nameLabel.Text = text
     end
@@ -4454,6 +4461,7 @@ end
 local MainTab = LuaUI.createTab("Main", "star")
 
 local CombatTab = LuaUI.createTab("Combat", "swords")
+local FarmTab = LuaUI.createTab("Auto Farm", "target")
 
 -- tab order sets the sidebar order: Config second to last, Misc last
 local VisualTab = LuaUI.createTab("Visual", "eye")
@@ -4994,6 +5002,10 @@ end, 1, "Ticks between rail, cart, fire and shot. 1 is fastest, raise it if a st
 LuaUI.createSlider(SettingsTab, nil, "Xbow Fire Wait (ticks)", 1, 6, 2, "", function(val)
     K.XBOW_FIRE_TICKS = math.floor(val)
 end, 1, "Ticks the fire step waits to appear before the shot goes. It was fixed at 4. 2 is the fast default, raise it if the shot flies before the fire shows.")
+
+LuaUI.createToggle(SettingsTab, nil, "Xbow Cart Fire In Front", "The fire goes on the side of the cart that faces you. Off: the side with the clearest shot at the cart is used instead.", true, function(val)
+    K.xbowFireFront = val
+end)
 
 LuaUI.createToggle(SettingsTab, nil, "Xbow Cart Instant Rail and Cart", "Rail and cart go out in the same tick, the cart does not wait for the rail to show up on your screen. Turn it off to go back to one step at a time if your server drops the cart.", true, function(val)
     K.xbowFast = val
@@ -6570,7 +6582,7 @@ function K.xbowPickSide(eye, hit, state)
         playerSide = Vector3.new(0, 0, toPlayer.Z >= 0 and 1 or -1)
     end
     local best, bestScore = nil, -1
-    for _, cand in ipairs({playerSide, Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}) do
+    for ci, cand in ipairs({playerSide, Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}) do
         local fireCenter = Vector3.new(cartCenter.X + cand.X, hit.cell.Y + 1.5, cartCenter.Z + cand.Z)
         local ground = World.blockRay(fireCenter, Vector3.new(0, -1, 0), 1.2, {"Solid"})
         local wall = World.blockRay(Vector3.new(cartCenter.X, hit.cell.Y + 1.5, cartCenter.Z), cand, 0.9, {"Solid"})
@@ -6588,7 +6600,8 @@ function K.xbowPickSide(eye, hit, state)
                     end
                 end
             end
-            -- candidate one is the player side, the later ones only win with strictly more clear lines
+            -- the fire goes on the side facing you whenever that cell can be clicked; the other sides are only the fallback
+            if ci == 1 and K.xbowFireFront then return cand end
             if clear > bestScore then best, bestScore = cand, clear end
         end
     end
@@ -6596,6 +6609,7 @@ function K.xbowPickSide(eye, hit, state)
 end
 
 K.xbowFast = true
+K.xbowFireFront = true
 
 local function startXbowCart()
     if xbowJob or not isAlive() then return end
@@ -6658,10 +6672,30 @@ K.INSTA_MAX_TICKS = 200
 K.lastBowUse, K.lastXbowUse, K.instaLast = nil, nil, 0
 
 -- which weapon the next arrow comes from: a bow is seen while it is drawn, a crossbow while it is held loaded
+-- Arrow numbers the server sends with every arrow (speed per unit of bow power, gravity, drag). The first shot of a session teaches
+-- them, from then on the landing spot is worked out at the moment the bow is released, before the server has answered.
+K.arrowCal = {speedPerPower = 3 * Config.BLOCK, g = 0.05 * Config.BLOCK, drag = 0.99, learned = false}
+K.bowDraw = nil
+K.instaPending = nil
+
 function K.instaWatch()
     local now = os.clock()
     local using = Hands.using
-    if using and using.kind == "bow" then K.lastBowUse = now end
+    if using and using.kind == "bow" then
+        K.lastBowUse = now
+        K.bowDraw = {start = using.start, slot = Hands.inv.selected}
+    elseif K.bowDraw then
+        local draw = K.bowDraw
+        K.bowDraw = nil
+        if Hands.inv.selected == draw.slot then
+            local power = Combat.bowPower(Controller.tickCount - draw.start)
+            if power >= 0.1 then
+                K.lastBowPower = power
+                K.lastBowRelease = now
+                if K.instaOn then pcall(K.instaRelease, power) end
+            end
+        end
+    end
     local held = Hands.inv and Hands.inv.hotbar and Hands.inv.hotbar[Hands.inv.selected]
     local def = held and Items.def(held)
     if def and def.kind == "crossbow" and (held.loaded or (using and using.kind == "crossbow")) then K.lastXbowUse = now end
@@ -6722,18 +6756,46 @@ function K.instaPlace(railCell)
     end)
 end
 
-function K.instaRun(d)
-    local hit = K.instaTrace(d)
-    if not hit then return end
+-- the rail cell for an arrow landing: on top of the block it hit, or on the floor below a wall it hit
+function K.instaRailCell(hit)
     local floorCell
     if hit.normal.Y >= 0.5 then
         floorCell = hit.cell
     else
         local fh = World.blockRay(hit.pos + hit.normal * 0.1, Vector3.new(0, -1, 0), 6, {"Solid"})
-        if not fh or fh.normal.Y < 0.5 then return end
+        if not fh or fh.normal.Y < 0.5 then return nil end
         floorCell = fh.cell
     end
-    K.instaPlace(floorCell + Vector3.new(0, 1, 0))
+    return floorCell + Vector3.new(0, 1, 0)
+end
+
+-- bow released: aim and power are known right now, the arrow's speed, gravity and drag are the learned ones
+function K.instaRelease(power)
+    local cal = K.arrowCal
+    if not cal.learned or not isAlive() or xbowJob then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    local B = Config.BLOCK
+    local hit = K.instaTrace({pos = eye * B, vel = Controller.look() * (cal.speedPerPower * power), g = cal.g, drag = cal.drag})
+    local cell = hit and K.instaRailCell(hit)
+    if not cell then return end
+    K.instaPending = {cell = cell, at = os.clock()}
+    K.instaLast = os.clock()
+    K.instaPlace(cell)
+end
+
+-- the server's real arrow data: exact landing. If the release-time cart is already on that cell nothing more happens.
+function K.instaRun(d)
+    local hit = K.instaTrace(d)
+    local cell = hit and K.instaRailCell(hit)
+    if not cell then return end
+    local pending = K.instaPending
+    K.instaPending = nil
+    if pending and os.clock() - pending.at < 3 then
+        if pending.cell == cell then return end
+        notify("Insta Cart", "Release guess was off, cart moved to the exact landing spot")
+    end
+    K.instaPlace(cell)
 end
 
 function K.instaProj(d)
@@ -6743,6 +6805,16 @@ function K.instaProj(d)
     local now = os.clock()
     local bowAt, xAt = K.lastBowUse, K.lastXbowUse
     if not bowAt or now - bowAt > 1.5 or (xAt and xAt > bowAt) then return end
+    -- learn the arrow numbers from this shot
+    if K.lastBowPower and K.lastBowPower > 0.2 and now - (K.lastBowRelease or 0) < 1.5 then
+        K.arrowCal.speedPerPower = d.vel.Magnitude / K.lastBowPower
+        K.arrowCal.g, K.arrowCal.drag = d.g, d.drag
+        K.arrowCal.learned = true
+    end
+    if K.instaPending and now - K.instaPending.at < 3 then
+        task.spawn(K.instaRun, d)
+        return
+    end
     if now - K.instaLast < 0.4 then return end
     K.instaLast = now
     task.spawn(K.instaRun, d)
@@ -7855,6 +7927,309 @@ LuaUI.createButton(CombatTab, "Clear Whitelist", function()
     K.WL = {}
     notify("Whitelist", "Cleared")
 end, false, true, nil, nil)
+
+-- Whitelist picker | lists everyone on the server, tap a name to whitelist or un-whitelist them. Whitelisted names are green
+-- here and carry a green WL tag on the name ESP. The list is saved with the rest of the settings.
+function K.isWL(player)
+    return K.WL[player.Name:lower()] == true or K.WL[player.DisplayName:lower()] == true
+end
+
+function K.wlSetPlayer(player, on)
+    local a, b = player.Name:lower(), player.DisplayName:lower()
+    if on then
+        K.WL[a] = true
+    else
+        K.WL[a] = nil
+        K.WL[b] = nil
+    end
+    K.autosaveDirty = true
+end
+
+function K.wlRefresh()
+    if not K.wlGui then return end
+    for _, ch in ipairs(K.wlScroll:GetChildren()) do
+        if ch:IsA("TextButton") then ch:Destroy() end
+    end
+    local list = {}
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LP then table.insert(list, pl) end
+    end
+    table.sort(list, function(a, b)
+        local wa, wb = K.isWL(a), K.isWL(b)
+        if wa ~= wb then return wa end
+        return a.Name:lower() < b.Name:lower()
+    end)
+    for i, pl in ipairs(list) do
+        local on = K.isWL(pl)
+        local row = Instance.new("TextButton")
+        row.Size = UDim2.new(1, -6, 0, 38)
+        row.LayoutOrder = i
+        row.BackgroundColor3 = on and Color3.fromRGB(24, 70, 36) or Color3.fromRGB(26, 26, 32)
+        row.BorderSizePixel = 0
+        row.AutoButtonColor = true
+        row.Font = Enum.Font.GothamBold
+        row.TextSize = 13
+        row.TextColor3 = on and Color3.fromRGB(120, 255, 140) or Color3.fromRGB(220, 220, 220)
+        row.TextXAlignment = Enum.TextXAlignment.Left
+        local shown = pl.DisplayName
+        if pl.DisplayName ~= pl.Name then shown = pl.DisplayName .. "  (@" .. pl.Name .. ")" end
+        row.Text = "  " .. shown .. (on and "   WHITELISTED" or "")
+        row.TextTruncate = Enum.TextTruncate.AtEnd
+        row.Parent = K.wlScroll
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 8)
+        c.Parent = row
+        row.Activated:Connect(function()
+            K.wlSetPlayer(pl, not K.isWL(pl))
+            K.wlRefresh()
+        end)
+    end
+    K.wlCountLbl.Text = K.wlCount() .. " whitelisted, tap a name to toggle"
+end
+
+function K.wlBuild()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "ManeWhitelist"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 900
+    gui.Enabled = false
+    gui.Parent = LP:WaitForChild("PlayerGui")
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 330, 0, 400)
+    frame.AnchorPoint = Vector2.new(0.5, 0.5)
+    frame.Position = UDim2.new(0.5, 0, 0.5, 0)
+    frame.BackgroundColor3 = Color3.fromRGB(13, 13, 17)
+    frame.BorderSizePixel = 0
+    frame.Parent = gui
+    local fc = Instance.new("UICorner")
+    fc.CornerRadius = UDim.new(0, 14)
+    fc.Parent = frame
+    local fs = Instance.new("UIStroke")
+    fs.Color = Color3.fromRGB(70, 130, 255)
+    fs.Thickness = 1.5
+    fs.Parent = frame
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -20, 0, 24)
+    title.Position = UDim2.new(0, 12, 0, 8)
+    title.BackgroundTransparency = 1
+    title.Text = "Whitelist"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 16
+    title.TextColor3 = Color3.fromRGB(235, 235, 235)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+    local count = Instance.new("TextLabel")
+    count.Size = UDim2.new(1, -20, 0, 16)
+    count.Position = UDim2.new(0, 12, 0, 32)
+    count.BackgroundTransparency = 1
+    count.Text = ""
+    count.Font = Enum.Font.Gotham
+    count.TextSize = 11
+    count.TextColor3 = Color3.fromRGB(150, 150, 150)
+    count.TextXAlignment = Enum.TextXAlignment.Left
+    count.Parent = frame
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -20, 1, -102)
+    scroll.Position = UDim2.new(0, 10, 0, 56)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.Parent = frame
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 6)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = scroll
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.new(1, -20, 0, 32)
+    close.Position = UDim2.new(0, 10, 1, -40)
+    close.BackgroundColor3 = Color3.fromRGB(70, 130, 255)
+    close.BorderSizePixel = 0
+    close.Text = "Close"
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 13
+    close.TextColor3 = Color3.new(1, 1, 1)
+    close.Parent = frame
+    local cc = Instance.new("UICorner")
+    cc.CornerRadius = UDim.new(0, 8)
+    cc.Parent = close
+    close.Activated:Connect(function() gui.Enabled = false end)
+    K.wlGui, K.wlScroll, K.wlCountLbl = gui, scroll, count
+    track(Players.PlayerAdded:Connect(function() if gui.Enabled then K.wlRefresh() end end))
+    track(Players.PlayerRemoving:Connect(function() task.defer(function() if gui.Enabled then K.wlRefresh() end end) end))
+end
+
+function K.wlOpen()
+    if not K.wlGui then K.wlBuild() end
+    K.wlGui.Enabled = true
+    K.wlRefresh()
+end
+
+LuaUI.createButton(CombatTab, "Pick Players to Whitelist", function()
+    K.wlOpen()
+end, false, true, "Opens the server player list. Tap a name to whitelist them, green means whitelisted.", nil)
+
+
+-- Auto Farm | teleports to the nearest enemy and kills them with the chosen method, then moves on to the next. Whitelisted players
+-- are never picked (World.targets is filtered). The teleport copies what the game's own "teleport" handler does to the state:
+-- pos and prev set, fallDistance zero, velocity zero. Whether the server accepts a client teleport is not in the files.
+-- Mace: rise K.farm.rise blocks above them, fall, smash with queueMaceSmash, wait the cycle delay, rise again.
+-- Sword: stand next to them and swing every time the cooldown is full.
+K.farm = {on = false, ready = false, method = "Mace", range = 80, rise = 5, gap = 10, target = nil, phase = "idle", phaseTick = 0, smashTick = -100}
+
+function K.farmTp(state, pos)
+    state.pos = pos
+    state.prev = pos
+    state.vel = Vector3.new(0, 0, 0)
+    state.fallDistance = 0
+    state.gliding = false
+end
+
+function K.farmPick(state)
+    local best, bestD = nil, K.farm.range
+    for _, t in ipairs(World.targets()) do
+        if t.model and t.feet and t.model:GetAttribute("Alive") ~= false then
+            local d = (t.feet - state.pos).Magnitude
+            if d <= bestD then best, bestD = t, d end
+        end
+    end
+    return best
+end
+
+function K.farmStop(reason)
+    K.farm.on = false
+    K.farm.target = nil
+    K.farm.phase = "idle"
+    if K.farmToggle then pcall(function() K.farmToggle:Set(false) end) end
+    if reason then notify("Auto Farm", reason) end
+end
+
+function K.farmSwing(t)
+    local eye = Controller.eye()
+    if not eye then return end
+    local _, ay, ap = getBestAimPointAndAngles(eye, t)
+    if savedYaw == nil then
+        savedYaw = Controller.yaw
+        savedPitch = Controller.pitch
+    end
+    Controller.yaw = ay
+    Controller.pitch = ap
+    K.headNote(ay, ap)
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = t})
+    end
+end
+
+function K.farmTick(state)
+    local f = K.farm
+    if not f.on then return end
+    if not state or not isAlive() or not u116_queue then return end
+    if (u116_queue.attacks or 0) > 0 or u116_queue.select then return end
+    local tick = Controller.tickCount
+    local t = f.target and findTargetById(f.target)
+    if t and (t.feet - state.pos).Magnitude > f.range + 20 then t = nil end
+    if not t then
+        t = K.farmPick(state)
+        f.target = t and t.id or nil
+        f.phase = "idle"
+        if not t then return end
+    end
+    local reach = K.reach and K.reach(Config.REACH) or Config.REACH
+
+    if f.method == "Sword" then
+        local swordSlot = getBestSwordSlot()
+        if not swordSlot then
+            K.farmStop("No sword in the hotbar")
+            return
+        end
+        local dx, dz = t.feet.X - state.pos.X, t.feet.Z - state.pos.Z
+        local horiz = math.sqrt(dx * dx + dz * dz)
+        if horiz > 2.4 or math.abs(state.pos.Y - t.feet.Y) > 1.2 then
+            local ux, uz = 0, 1
+            if horiz > 1e-3 then ux, uz = dx / horiz, dz / horiz end
+            K.farmTp(state, Vector3.new(t.feet.X - ux * 1.6, t.feet.Y, t.feet.Z - uz * 1.6))
+        end
+        if Hands.inv.selected ~= swordSlot then
+            u116_queue.select = swordSlot
+            return
+        end
+        if Hands.strength(0) >= 0.95 then K.farmSwing(t) end
+        return
+    end
+
+    -- mace
+    local maceSlot = getBestMaceSlot(f.rise + 2)
+    if not maceSlot then
+        K.farmStop("No mace in the hotbar")
+        return
+    end
+    if f.phase == "idle" then
+        if tick - f.smashTick < f.gap then return end
+        local up = f.rise
+        local ceil = World.blockRay(t.feet + Vector3.new(0, t.height or 1.8, 0), Vector3.new(0, 1, 0), f.rise + 1, {"Solid"})
+        if ceil then up = math.max(2.5, ceil.dist - 1) end
+        K.farmTp(state, Vector3.new(t.feet.X, t.feet.Y + up, t.feet.Z))
+        f.phase = "fall"
+        f.phaseTick = tick
+        return
+    end
+    -- falling: stay above them, smash when they are in reach
+    if state.onGround and tick - f.phaseTick > 2 then
+        f.phase = "idle"
+        return
+    end
+    if tick - f.phaseTick > 40 then
+        f.phase = "idle"
+        return
+    end
+    local ox, oz = t.feet.X - state.pos.X, t.feet.Z - state.pos.Z
+    if math.sqrt(ox * ox + oz * oz) > 0.6 then
+        state.pos = Vector3.new(t.feet.X, state.pos.Y, t.feet.Z)
+        state.prev = state.pos
+    end
+    if state.fallDistance > Combat.SMASH_MIN_FALL then
+        local near = getClosestTarget(reach, 360)
+        if near and near.id == t.id and queueMaceSmash(near) then
+            f.smashTick = tick
+            f.phase = "idle"
+        end
+    end
+end
+table.insert(Controller.beforeTick, 9, K.farmTick)
+
+LuaUI.newSection(FarmTab, "Auto Farm")
+
+K.farmToggle = LuaUI.createToggle(FarmTab, nil, "Auto Farm", "Teleports to the nearest player (not whitelisted) and kills them with the chosen method, then moves on to the next. Needs a mace or a sword in the hotbar. The server may or may not accept the teleport.", false, function(val)
+    if not K.farm.ready then return end
+    K.farm.on = val
+    K.farm.target = nil
+    K.farm.phase = "idle"
+end)
+
+LuaUI.createDropdown(FarmTab, nil, "Method", {"Mace", "Sword"}, "Mace", function(val)
+    K.farm.method = val
+    K.farm.phase = "idle"
+end, "Mace: teleport above them, fall, smash, repeat. Sword: teleport next to them and keep swinging.")
+
+LuaUI.createSlider(FarmTab, nil, "Search Range (blocks)", 10, 200, 80, "", function(val)
+    K.farm.range = val
+end, 5, "How far away a player can be and still get picked.")
+
+LuaUI.createSlider(FarmTab, nil, "Mace Rise (blocks)", 3, 8, 5, "", function(val)
+    K.farm.rise = val
+end, 1, "How far above them the mace teleport puts you before the fall. It is lowered when a ceiling is in the way.")
+
+LuaUI.createSlider(FarmTab, nil, "Mace Cycle Delay (ticks)", 0, 40, 10, "", function(val)
+    K.farm.gap = math.floor(val)
+end, 1, "Ticks to wait after a smash before the next rise. The mace cooldown is about 33 ticks, raise this if hits land weak.")
+
+LuaUI.createButton(FarmTab, "Whitelist Players", function()
+    K.wlOpen()
+end, false, true, "Opens the player list so you can pick who is never targeted.", nil)
+
 
 -- Elytra Spear | elytra in to about K.ES_RING blocks from the target, then dive at them with the spear in hand and use held.
 -- After the pass it breaks away back to the ring and goes again until the target is dead or the button is pressed.
@@ -9777,6 +10152,57 @@ track(RunService.RenderStepped:Connect(function()
     end
 end))
 
+
+-- ManeClient user tag | the owner sees a gray "ManeClient User" tag above every player on the server who runs this script.
+-- Clients cannot talk to each other inside the game, so this needs a small endpoint of yours in K.PRESENCE_URL:
+--   POST <url>/ping   body {"userId":123,"name":"x","jobId":"..."}   remembers the user for this server for about a minute
+--   GET  <url>/users?job=<jobId>   returns {"userIds":[123,456]}
+-- With K.PRESENCE_URL empty nothing is sent and nothing is shown.
+K.PRESENCE_URL = ""
+K.presenceOn = true
+K.presenceUsers = {}
+K.USER_ROLE = {key = "user", text = "ManeClient User"}
+ROLE.colors.user = Color3.fromRGB(130, 130, 130)
+
+function K.presenceRequest(method, url, body)
+    local req = request or http_request or (syn and syn.request) or (http and http.request)
+    if not req then return nil end
+    local ok, res = pcall(req, {
+        Url = url,
+        Method = method,
+        Headers = {["Content-Type"] = "application/json"},
+        Body = body,
+    })
+    if ok and type(res) == "table" and (res.Success == true or res.StatusCode == 200) then return res.Body end
+    return nil
+end
+
+task.spawn(function()
+    while not K.unloaded do
+        if K.PRESENCE_URL ~= "" then
+            if K.presenceOn then
+                K.presenceRequest("POST", K.PRESENCE_URL .. "/ping", EspHttp:JSONEncode({userId = LP.UserId, name = LP.Name, jobId = game.JobId}))
+            end
+            if ROLE.isOwner() then
+                local body = K.presenceRequest("GET", K.PRESENCE_URL .. "/users?job=" .. game.JobId)
+                if body then
+                    local okJ, data = pcall(EspHttp.JSONDecode, EspHttp, body)
+                    if okJ and type(data) == "table" and type(data.userIds) == "table" then
+                        local set = {}
+                        for _, id in ipairs(data.userIds) do set[id] = true end
+                        K.presenceUsers = set
+                    end
+                end
+            end
+        end
+        task.wait(15)
+    end
+end)
+
+LuaUI.createToggle(SettingsTab, nil, "Show Me As ManeClient User", "Lets the script owner see that you run ManeClient: a gray ManeClient User tag above your head on his screen. It sends your user id and the server id to his presence endpoint every 15 seconds. Turn it off to stop sending.", true, function(val)
+    K.presenceOn = val
+end)
+
 unloadManeClient = function()
     K.unloaded = true
     pcall(K.headVisualRestore)
@@ -9813,7 +10239,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.walkTick or list[i] == K.aimTick or list[i] == K.governTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick or list[i] == K.instaWatch or list[i] == K.dtapWatch then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.walkTick or list[i] == K.aimTick or list[i] == K.governTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick or list[i] == K.instaWatch or list[i] == K.dtapWatch or list[i] == K.farmTick then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -10138,6 +10564,9 @@ function K.autosaveCollect()
         local v = entry.value
         if v ~= nil and type(v) ~= "table" and type(v) ~= "function" then data.ui[key] = v end
     end
+    data.wl = {}
+    for name in pairs(K.WL) do table.insert(data.wl, name) end
+    table.sort(data.wl)
     data.xf = {}
     for name, reg in pairs(K.floatReg) do
         local pos = reg.btn.Position
@@ -10167,6 +10596,7 @@ function K.autosaveSignature(data)
     if data.mini then table.insert(parts, "mini@" .. table.concat(data.mini, ",")) end
     for name, on in pairs(data.potions) do table.insert(parts, name .. ":" .. tostring(on)) end
     table.insert(parts, "lunge=" .. tostring(data.lunge))
+    table.insert(parts, "wl=" .. table.concat(data.wl or {}, ","))
     table.sort(parts)
     return table.concat(parts, "|")
 end
@@ -10197,6 +10627,12 @@ function K.autosaveLoad()
         local reg = K.floatReg[name]
         if reg and type(p) == "table" and #p == 4 then
             reg.btn.Position = UDim2.new(p[1], p[2], p[3], p[4])
+        end
+    end
+    if type(data.wl) == "table" then
+        K.WL = {}
+        for _, name in ipairs(data.wl) do
+            if type(name) == "string" then K.WL[name] = true end
         end
     end
     for name, x in pairs(data.xf or {}) do
@@ -10241,6 +10677,9 @@ pcall(K.autosaveLoad)
 if K.fcToggle then pcall(function() K.fcToggle:Set(false) end) end
 if K.flToggle then pcall(function() K.flToggle:Set(false) end) end
 K.cam.ready = true
+if K.farmToggle then pcall(function() K.farmToggle:Set(false) end) end
+K.farm.on = false
+K.farm.ready = true
 
 do
     local acc = 0
