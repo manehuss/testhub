@@ -301,14 +301,44 @@ end
 
 K.dtapOn = false
 K.DTAP_GAP = 1
+K.DTAP_LEAD = 8
 K.dtap = nil
+K.dtapGo = false
 
--- the spear half of a Dtap: select the spear and click in the same tick, so the click is a swap hit and takes the
--- cooldown of the item you came from. If it does not connect the mace half still runs, you lose nothing.
-function K.dtapStrike(target, spearSlot, aimYaw, aimPitch)
-    if not u116_queue then return false end
-    if Hands.using then pcall(Hands.stopUsing, false) end
-    if Hands.inv.selected ~= spearSlot then u116_queue.select = spearSlot end
+function K.dtapRelease()
+    K.dtap = nil
+    pcall(Input.setVirtual, "use", false)
+    if Hands.using and Hands.using.kind == "spear" then pcall(Hands.stopUsing, false) end
+end
+
+-- Dtap, spear half. The spear is used the way the game wants it: select it, hold use, and once chargeDelay has passed the game's
+-- own tick sends spearHit every tick the target is picked inside the spear's maxReach. The charge starts K.DTAP_LEAD blocks
+-- before mace reach so it is ready when you arrive. Returns "busy" while it works, "mace" the tick the mace should go.
+function K.dtapStep(target, spearSlot, aimYaw, aimPitch, inReach)
+    local tick = Controller.tickCount
+    local d = K.dtap
+    if d and d.target ~= target.id then K.dtapRelease(); d = nil end
+    if not d then
+        d = {target = target.id, started = tick}
+        K.dtap = d
+    end
+    d.lastTick = tick
+    if d.hitTick then
+        if tick - d.hitTick >= K.DTAP_GAP then
+            K.dtapRelease()
+            return "mace"
+        end
+        return "busy"
+    end
+    -- the spear never connected (cooldown, no pick, no spear charge): inside mace reach the smash goes anyway
+    if inReach and ((d.chargedAt and tick - d.chargedAt > 10) or tick - d.started > 30) then
+        K.dtapRelease()
+        return "mace"
+    end
+    if tick - d.started > 80 then
+        K.dtapRelease()
+        return "busy"
+    end
     if savedYaw == nil then
         savedYaw = Controller.yaw
         savedPitch = Controller.pitch
@@ -316,14 +346,32 @@ function K.dtapStrike(target, spearSlot, aimYaw, aimPitch)
     Controller.yaw = aimYaw
     Controller.pitch = aimPitch
     K.headNote(aimYaw, aimPitch)
-    u116_queue.attacks = 1
-    if u224_targets then
-        table.clear(u224_targets)
-        table.insert(u224_targets, {look = Controller.look(), target = target})
+    if Hands.using and Hands.using.kind ~= "spear" then pcall(Hands.stopUsing, false) end
+    if Hands.inv.selected ~= spearSlot then
+        u116_queue.select = spearSlot
+        return "busy"
     end
-    K.dtap = {at = Controller.tickCount + K.DTAP_GAP, started = Controller.tickCount}
-    return true
+    local using = Hands.using
+    if not (using and using.kind == "spear") then
+        Input.setVirtual("use", true)
+        return "busy"
+    end
+    local def = Items.def(Hands.held())
+    if not def or def.kind ~= "spear" then return "busy" end
+    if (tick - using.start) / 20 < def.chargeDelay then return "busy" end
+    d.chargedAt = d.chargedAt or tick
+    local eye = Controller.eye()
+    local picked = eye and World.pick(eye, Controller.look(), def.maxReach, 0.3)
+    if picked and picked.id == target.id then d.hitTick = tick end -- the game's tick sends spearHit this tick
+    return "busy"
 end
+
+-- a Dtap that lost its target or ran out of fall lets go of the spear
+function K.dtapWatch()
+    local d = K.dtap
+    if d and (d.lastTick or 0) < Controller.tickCount - 1 then K.dtapRelease() end
+end
+table.insert(Controller.beforeTick, K.dtapWatch)
 
 local function queueMaceSmash(target)
     local state = Controller.state
@@ -341,6 +389,7 @@ local function queueMaceSmash(target)
     if not maceSlot then return false end
     -- stun slam: a shielding target takes an axe hit first, the mace follows about 0.1s later
     local followUp = false
+    if K.slam and state.onGround then K.slam = nil end
     if K.slam then
         local age = Controller.tickCount - K.slam.started
         if Controller.tickCount < K.slam.at and age < 20 then return false end
@@ -349,18 +398,10 @@ local function queueMaceSmash(target)
     elseif K.stunSlamStart(target) then
         return true
     end
-    -- Dtap | only with Auto Mace on as well: spear strike this tick, mace smash K.DTAP_GAP ticks later in the same fall
-    if not followUp and Cfg.AutoMace and K.dtapOn then
-        local d = K.dtap
-        if d and Controller.tickCount - d.started > 12 then K.dtap = nil; d = nil end
-        if d then
-            if Controller.tickCount < d.at then return false end
-            K.dtap = nil
-            followUp = true
-        else
-            local spearSlot = K.getSpearSlot()
-            if spearSlot and K.dtapStrike(target, spearSlot, aimYaw, aimPitch) then return true end
-        end
+    -- Dtap | the spear half already happened in onPreTick (K.dtapStep), the mace goes this tick
+    if not followUp and K.dtapGo then
+        K.dtapGo = false
+        followUp = true
     end
     local origSlot = Hands.inv.selected
     if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
@@ -410,7 +451,7 @@ local function onPreTick(state)
     if not hasMace then return end
 
     if Cfg.MaceElytraDive and state.gliding and state.fallDistance > 2.0 then
-        local diveTarget = getClosestTarget(reach + (K.DIVE_LEAD or 2.5), 360)
+        local diveTarget = getClosestTarget(reach + math.max(K.DIVE_LEAD or 2.5, state.vel.Magnitude * 3), 360)
         if diveTarget then
             if swapChestArmor(false, true) then return end
         end
@@ -419,7 +460,24 @@ local function onPreTick(state)
     local falling = (state.fallDistance > Cfg.MaceMinFall) or Cfg.MaceFallSpoof
     if falling and not state.gliding then
         local maceTarget = getClosestTarget(reach, 360)
-        if maceTarget and queueMaceSmash(maceTarget) then return end
+        -- Dtap: Auto Mace and Dtap both on, a spear in the hotbar, the target not behind a shield (that is the stun slam job)
+        if Cfg.AutoMace and K.dtapOn and not K.slam and Controller.tickCount - lastMaceSmashTick >= 6 then
+            local spearSlot = K.getSpearSlot()
+            local dtTarget = spearSlot and (maceTarget or getClosestTarget(reach + K.DTAP_LEAD, 360))
+            if dtTarget and dtTarget.model and dtTarget.model:GetAttribute("Using") ~= "shield" then
+                local eye = Controller.eye()
+                if eye then
+                    local _, ay, ap = getBestAimPointAndAngles(eye, dtTarget)
+                    if K.dtapStep(dtTarget, spearSlot, ay, ap, maceTarget ~= nil) == "mace" then
+                        K.dtapGo = true
+                    else
+                        return
+                    end
+                end
+            end
+        end
+        if maceTarget and queueMaceSmash(maceTarget) then K.dtapGo = false return end
+        K.dtapGo = false
     end
 end
 
@@ -450,8 +508,30 @@ K.STUN_GAP_TICKS = 1 -- the server reads the axe hit before the mace packet that
 K.SHIELD_GAP_TICKS = 2
 K.slam = nil
 
+-- ticks until the feet reach the floor under you, falling with the game's own step: vy = (vy - GRAVITY) * DRAG_Y
+-- how far from the target the elytra has to come off: reach plus the distance flown while the armor swap goes through
+function K.swapDist(state, reach)
+    local speed = state.vel.Magnitude
+    return math.max(reach + 4, reach + speed * 5)
+end
+
+function K.groundTicks(state)
+    local hit = World.blockRay(state.pos, Vector3.new(0, -1, 0), 40, {"Solid"})
+    if not hit then return 99 end
+    local drop, vy, ticks = hit.dist, state.vel.Y, 0
+    while drop > 0 and ticks < 40 do
+        vy = (vy - Config.GRAVITY) * Config.DRAG_Y
+        drop = drop + vy
+        ticks = ticks + 1
+    end
+    return ticks
+end
+
 function K.stunSlamStart(target)
     if not target or not target.model or not u116_queue then return false end
+    local st = Controller.state
+    -- axe and mace both have to land before you do, otherwise skip the stun and just smash
+    if not st or st.onGround or K.groundTicks(st) < K.STUN_GAP_TICKS + 3 then return false end
     if target.model:GetAttribute("Using") ~= "shield" then return false end
     if (K.shieldLock[target.id] or 0) > Controller.tickCount then return false end
     local axeSlot = getShieldBreakSlot()
@@ -792,13 +872,13 @@ local function onElytraChainTick(state)
         if not rocketActive and dist3 > K.STRIKE_RANGE and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
             if chainFire(tick) then EL.aimRockets = EL.aimRockets + 1 end
         end
-        if dist3 <= EL.swapRange then EL.phase = "strike" end
+        if dist3 <= K.swapDist(state, K.reach and K.reach(Config.REACH) or Config.REACH) then EL.phase = "strike" end
         return
     end
 
     chainLook(aimYaw, aimPitch)
     if dist3 <= K.STRIKE_RANGE then K.govern(state, K.STRIKE_CAP) end
-    if dist3 > EL.swapRange + 12 then
+    if dist3 > K.swapDist(state, K.reach and K.reach(Config.REACH) or Config.REACH) + 12 then
         EL.phase = "aim"
         return
     end
@@ -806,7 +886,7 @@ local function onElytraChainTick(state)
         if chainFire(tick) then EL.aimRockets = EL.aimRockets + 1 end
     end
     if wearingElytra and swapChestArmor(false, false) then EL.swapTick = tick end
-    if state.gliding and EL.swapTick and tick - EL.swapTick >= 6 then
+    if state.gliding and EL.swapTick and tick - EL.swapTick >= 4 then
         state.gliding = false
         EL.swapTick = nil
     end
@@ -929,6 +1009,7 @@ espGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 espGui.Parent = LP:WaitForChild("PlayerGui")
 
 local espEnabled = false
+K.esp = {box = false, hearts = true, gear = true, tracers = false}
 local activeESP = {}
 local espParts = {}
 
@@ -1139,6 +1220,7 @@ local function createESP(player)
         role = role,
         rolePill = rolePill,
         heartsRow = heartsRow,
+        row = row,
         hearts = hearts,
         slots = {
             off = makeSlot(row, 1),
@@ -1221,11 +1303,11 @@ local function updateESPData(player, char, parts, blocks)
     local hp = char:GetAttribute("Health")
     local absorb = char:GetAttribute("Absorption") or 0
     local kill = espKill(char, parts, hp, absorb)
-    if hp ~= parts.hp or absorb ~= parts.absorb or blocks ~= parts.blocks or kill ~= parts.kill then
-        parts.hp, parts.absorb, parts.blocks, parts.kill = hp, absorb, blocks, kill
+    if hp ~= parts.hp or absorb ~= parts.absorb or blocks ~= parts.blocks or kill ~= parts.kill or parts.heartOpt ~= K.esp.hearts then
+        parts.hp, parts.absorb, parts.blocks, parts.kill, parts.heartOpt = hp, absorb, blocks, kill, K.esp.hearts
         setHearts(parts, hp)
         local text = char:GetAttribute("DisplayName") or player.Name
-        if type(hp) == "number" then
+        if type(hp) == "number" and K.esp.hearts then
             local ratio = math.clamp(hp / 20, 0, 1)
             local color = Color3.fromRGB(255, 85, 85):Lerp(Color3.fromRGB(85, 255, 85), ratio)
             text = text .. string.format(' <font color="#%s">\u{2665} %s</font>', color:ToHex(), tostring(math.floor(hp * 10 + 0.5) / 10))
@@ -1241,6 +1323,8 @@ local function updateESPData(player, char, parts, blocks)
         end
         parts.nameLabel.Text = text
     end
+    parts.row.Visible = K.esp.gear
+    parts.heartsRow.Visible = K.esp.hearts and type(parts.hp) == "number"
     local heldRaw = char:GetAttribute("Held")
     if heldRaw ~= parts.heldRaw then
         parts.heldRaw = heldRaw
@@ -1297,6 +1381,93 @@ track(RunService.RenderStepped:Connect(function()
                     end
                 end
                 holder.Visible = on
+            end
+        end
+    end
+end))
+
+-- Box and Tracers | drawn with plain frames in the same gui as the name ESP, each works without the name ESP
+K.espDraw = {}
+
+function K.espDrawRemove(player)
+    local d = K.espDraw[player]
+    if d then
+        d.box:Destroy()
+        d.tracer:Destroy()
+        K.espDraw[player] = nil
+    end
+end
+
+function K.espDrawClear()
+    for player in pairs(K.espDraw) do K.espDrawRemove(player) end
+end
+
+function K.espDrawMake(player)
+    local box = Instance.new("Frame")
+    box.Name = "EspBox"
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 0
+    box.Visible = false
+    box.Parent = espGui
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 70, 70)
+    stroke.Thickness = 1.5
+    stroke.Parent = box
+    local tracer = Instance.new("Frame")
+    tracer.Name = "EspTracer"
+    tracer.AnchorPoint = Vector2.new(0.5, 0.5)
+    tracer.BackgroundColor3 = Color3.fromRGB(80, 160, 255)
+    tracer.BorderSizePixel = 0
+    tracer.Visible = false
+    tracer.Parent = espGui
+    K.espDraw[player] = {box = box, tracer = tracer}
+    return K.espDraw[player]
+end
+
+track(Players.PlayerRemoving:Connect(function(player) K.espDrawRemove(player) end))
+
+track(RunService.RenderStepped:Connect(function()
+    local cam = workspace.CurrentCamera
+    if not (K.esp.box or K.esp.tracers) or not cam then
+        if next(K.espDraw) then K.espDrawClear() end
+        return
+    end
+    local vp = cam.ViewportSize
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LP then
+            local char = player.Character
+            local root = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
+            local shown = false
+            if root and char:GetAttribute("Alive") ~= false then
+                local cf, size = char:GetBoundingBox()
+                local top = cam:WorldToViewportPoint(cf.Position + Vector3.new(0, size.Y / 2, 0))
+                local bot = cam:WorldToViewportPoint(cf.Position - Vector3.new(0, size.Y / 2, 0))
+                if top.Z > 0 and bot.Z > 0 and (root.Position - cam.CFrame.Position).Magnitude <= 600 then
+                    local d = K.espDraw[player] or K.espDrawMake(player)
+                    local h = math.abs(bot.Y - top.Y)
+                    local w = h * 0.55
+                    d.box.Visible = K.esp.box
+                    d.box.Position = UDim2.fromOffset(bot.X - w / 2, math.min(top.Y, bot.Y))
+                    d.box.Size = UDim2.fromOffset(w, h)
+                    if K.esp.tracers then
+                        local fx, fy = vp.X / 2, vp.Y
+                        local dx, dy = bot.X - fx, bot.Y - fy
+                        d.tracer.Visible = true
+                        d.tracer.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy), 1.5)
+                        d.tracer.Position = UDim2.fromOffset(fx + dx / 2, fy + dy / 2)
+                        d.tracer.Rotation = math.deg(math.atan2(dy, dx))
+                    else
+                        d.tracer.Visible = false
+                    end
+                    shown = true
+                end
+            end
+            if not shown then
+                local d = K.espDraw[player]
+                if d then
+                    d.box.Visible = false
+                    d.tracer.Visible = false
+                end
             end
         end
     end
@@ -1616,6 +1787,7 @@ local uiGen = 0
 local function animateOpen()
     uiGen = uiGen + 1
     uiOpen = true
+    if K.islandApply then K.islandApply() end
     GlowWrap.Visible = true
     GlowWrap.Size = mainSize
     Main.Size = mainSize
@@ -1641,6 +1813,7 @@ local function animateClose(cb)
         GlowWrap.Visible = false
         openScale.Scale = 1
         Main.BackgroundTransparency = 0
+        if K.islandApply then K.islandApply() end
         if cb then cb() end
     end)
 end
@@ -2802,6 +2975,13 @@ do
         chip.Visible = on
     end
     Island.setStatsVisible(Config.toggles["hud_island_stats"] ~= false)
+
+    -- the bar can be removed while the menu is closed; it always shows while the menu is open so the menu can still be closed
+    K.islandHidden = false
+    K.islandApply = function()
+        island.Visible = (not K.islandHidden) or uiOpen
+        if not island.Visible and Island.closeQuick then Island.closeQuick() end
+    end
 end
 
 do
@@ -4567,13 +4747,18 @@ local autoMaceToggle = LuaUI.createToggle(CombatTab, nil, "Auto Mace", "Automati
     Cfg.AutoMace = val
 end)
 
-LuaUI.createToggle(CombatTab, nil, "Dtap", "Spear and mace double tap. Does nothing unless Auto Mace is on too. Falling above a target: spear strike first, then the mace smash. Needs a spear and a mace in the hotbar.", false, function(val)
+LuaUI.createToggle(CombatTab, nil, "Dtap", "Spear and mace double tap. Does nothing unless Auto Mace is on too. Falling toward a target: the spear is used (charged, then spearHit) first, then the mace smash follows. Needs a spear and a mace in the hotbar.", false, function(val)
     K.dtapOn = val
+    if not val then K.dtapRelease() end
 end)
+
+LuaUI.createSlider(CombatTab, nil, "Dtap Spear Lead (blocks)", 2, 16, 8, "", function(val)
+    K.DTAP_LEAD = val
+end, 1, "How far before mace reach the spear starts charging. The charge takes about 0.4s, so a bigger lead means it is ready when you arrive.")
 
 LuaUI.createSlider(CombatTab, nil, "Dtap Gap (ticks)", 1, 6, 1, "", function(val)
     K.DTAP_GAP = math.floor(val)
-end, 1, "Ticks between the spear strike and the mace smash. 1 is fastest. Raise it if the mace hit lands weak right after the spear.")
+end, 1, "Ticks between the spear hit and the mace smash. 1 is fastest. Raise it if the mace hit lands weak right after the spear.")
 
 LuaUI.createToggle(CombatTab, nil, "Elytra Mace Button", "Shows the floating ELY MACE button. Look at a player and tap it to dive-attack them.", false, function(val)
     if elyGui then elyGui.Enabled = val end
@@ -4810,6 +4995,10 @@ LuaUI.createSlider(SettingsTab, nil, "Xbow Fire Wait (ticks)", 1, 6, 2, "", func
     K.XBOW_FIRE_TICKS = math.floor(val)
 end, 1, "Ticks the fire step waits to appear before the shot goes. It was fixed at 4. 2 is the fast default, raise it if the shot flies before the fire shows.")
 
+LuaUI.createToggle(SettingsTab, nil, "Xbow Cart Instant Rail and Cart", "Rail and cart go out in the same tick, the cart does not wait for the rail to show up on your screen. Turn it off to go back to one step at a time if your server drops the cart.", true, function(val)
+    K.xbowFast = val
+end)
+
 LuaUI.createToggle(SettingsTab, nil, "Anti-Knockback While Xbow Cart", "Ignores knockback only for the length of an xbow cart run, without turning the global toggle on.", true, function(val)
     Cfg.XbowAntiKB = val
 end)
@@ -4884,6 +5073,22 @@ LuaUI.createToggle(VisualTab, nil, "Name ESP", "Shows player names above their h
     else
         for p in pairs(activeESP) do removeESP(p) end
     end
+end)
+
+LuaUI.createToggle(VisualTab, nil, "Box ESP", "Draws a box around every other player. Works without Name ESP.", false, function(val)
+    K.esp.box = val
+end)
+
+LuaUI.createToggle(VisualTab, nil, "Heart Indicator", "Shows the health hearts and the health number on the name ESP.", true, function(val)
+    K.esp.hearts = val
+end)
+
+LuaUI.createToggle(VisualTab, nil, "Armor and Inventory HUD", "Shows their armor, held item and offhand icons on the name ESP.", true, function(val)
+    K.esp.gear = val
+end)
+
+LuaUI.createToggle(VisualTab, nil, "Tracers", "Draws a line from the bottom of your screen to every other player. Works without Name ESP.", false, function(val)
+    K.esp.tracers = val
 end)
 
 -- MISC TAB
@@ -6214,7 +6419,7 @@ local function onXbowTick(state)
             if step.rail then
                 aimAt(xbowAimPoint(job.floor, eye, {"Solid"}))
             elseif step.fire then
-                aimAt(xbowAimPoint(job.fireFloor, eye, {"Solid"}))
+                aimAt(K.fireClickPoint(eye, job.fireCell) or xbowAimPoint(job.fireFloor, eye, {"Solid"}))
             elseif step.cart then
                 aimAt(xbowAimPoint(job.floor, eye, {"Solid", "Rails"}))
             else
@@ -6227,6 +6432,12 @@ local function onXbowTick(state)
     if tick < job.nextTick then return end
     if not step then
         finishXbow(job)
+        return
+    end
+    if step.kind == "railcart" then
+        K.placeRailCart(job.floorCell + Vector3.new(0, 1, 0), step.railSlot, step.cartSlot, true)
+        job.idx = job.idx + 1
+        job.nextTick = tick + K.XBOW_STEP_TICKS
         return
     end
     if step.kind == "use" and step.cart then
@@ -6331,6 +6542,21 @@ K.XBOW_AIM_OFFS = {
     {0, -0.25, 0}, {0.4, 0, 0}, {-0.4, 0, 0}, {0, 0, 0.4}, {0, 0, -0.4},
 }
 
+-- a point on the top face of the floor block under the fire cell where the click from the eye really lands on that top face
+-- (not on a neighbouring block's side, which puts the fire in the wrong cell)
+function K.fireClickPoint(eye, floorCell)
+    for _, off in ipairs({{0.5, 0.5}, {0.3, 0.5}, {0.7, 0.5}, {0.5, 0.3}, {0.5, 0.7}, {0.3, 0.3}, {0.7, 0.7}, {0.3, 0.7}, {0.7, 0.3}}) do
+        local point = Vector3.new(floorCell.X + off[1], floorCell.Y + 1, floorCell.Z + off[2])
+        local delta = point - eye
+        local dist = delta.Magnitude
+        if dist > 1e-4 and dist <= K.XBOW_REACH + 0.4 then
+            local hit = World.blockRay(eye, delta.Unit, dist + 0.3, {"Solid"})
+            if hit and hit.cell == floorCell and hit.normal.Y >= 0.5 then return hit.pos end
+        end
+    end
+    return nil
+end
+
 -- fire cell for the xbow cart. Every placeable side (floor under it, nothing solid between it and the cart) is scored by how many
 -- cart aim points still have a clear line from the eye past the fire cell box. Straight on or diagonal, the side with the
 -- most clear lines wins, ties go to the player side.
@@ -6348,7 +6574,7 @@ function K.xbowPickSide(eye, hit, state)
         local fireCenter = Vector3.new(cartCenter.X + cand.X, hit.cell.Y + 1.5, cartCenter.Z + cand.Z)
         local ground = World.blockRay(fireCenter, Vector3.new(0, -1, 0), 1.2, {"Solid"})
         local wall = World.blockRay(Vector3.new(cartCenter.X, hit.cell.Y + 1.5, cartCenter.Z), cand, 0.9, {"Solid"})
-        if ground and not wall then
+        if ground and not wall and K.fireClickPoint(eye, hit.cell + cand) then
             local clear = 0
             for _, off in ipairs(K.XBOW_AIM_OFFS) do
                 local point = cartCenter + Vector3.new(off[1], off[2], off[3])
@@ -6368,6 +6594,8 @@ function K.xbowPickSide(eye, hit, state)
     end
     return best or playerSide
 end
+
+K.xbowFast = true
 
 local function startXbowCart()
     if xbowJob or not isAlive() then return end
@@ -6400,8 +6628,12 @@ local function startXbowCart()
     local steps = {}
     local bow = Hands.inv.hotbar[bowSlot]
     if not (bow and bow.loaded) then table.insert(steps, {kind = "charge", slot = bowSlot}) end
-    table.insert(steps, {kind = "use", slot = railSlot, rail = true})
-    table.insert(steps, {kind = "use", slot = cartSlot, cart = true})
+    if K.xbowFast then
+        table.insert(steps, {kind = "railcart", railSlot = railSlot, cartSlot = cartSlot})
+    else
+        table.insert(steps, {kind = "use", slot = railSlot, rail = true})
+        table.insert(steps, {kind = "use", slot = cartSlot, cart = true})
+    end
     table.insert(steps, {kind = "use", slot = fireSlot, fire = true})
     table.insert(steps, {kind = "use", slot = bowSlot})
     local side = K.xbowPickSide(eye, hit, state)
@@ -6412,6 +6644,8 @@ local function startXbowCart()
         nextTick = Controller.tickCount,
         prevSlot = Hands.inv.selected,
         floor = hit.pos,
+        floorCell = hit.cell,
+        fireCell = hit.cell + side,
         fireFloor = hit.cell + side + Vector3.new(0.5, 1, 0.5),
     }
 end
@@ -6452,13 +6686,9 @@ function K.instaTrace(d)
     return nil
 end
 
-function K.instaPlace(railCell)
-    local railSlot = hotbarKindSlot("rail")
-    local cartSlot = hotbarKindSlot("tntcart")
-    if not railSlot or not cartSlot then
-        notify("Insta Cart", "Missing in hotbar: " .. (not railSlot and "rail " or "") .. (not cartSlot and "TNT minecart" or ""))
-        return
-    end
+-- rail and cart in one go: each is a "use" packet carrying the rail cell, sent right after its select packet, so the cart does
+-- not wait for the rail to show up on this client. The server reads them in order.
+function K.placeRailCart(railCell, railSlot, cartSlot, keepSelection)
     local prev = Hands.inv.selected
     local look = Controller.look()
     local function useSlot(slot)
@@ -6467,10 +6697,21 @@ function K.instaPlace(railCell)
         if Hands.inv.selected ~= slot then Hands.select(slot) end
         Net.send({a = "use", hand = "main", look = look, item = it.id, cell = railCell})
     end
+    if Hands.using then pcall(Hands.stopUsing, false) end
     useSlot(railSlot)
     useSlot(cartSlot)
-    if Hands.inv.selected ~= prev then Hands.select(prev) end
+    if not keepSelection and Hands.inv.selected ~= prev then Hands.select(prev) end
     lastCartSlot = cartSlot
+end
+
+function K.instaPlace(railCell)
+    local railSlot = hotbarKindSlot("rail")
+    local cartSlot = hotbarKindSlot("tntcart")
+    if not railSlot or not cartSlot then
+        notify("Insta Cart", "Missing in hotbar: " .. (not railSlot and "rail " or "") .. (not cartSlot and "TNT minecart" or ""))
+        return
+    end
+    K.placeRailCart(railCell, railSlot, cartSlot, false)
     task.delay(0.15, ensureCartStock)
     -- the server decides reach, so check that the rail really showed up
     task.delay(0.6, function()
@@ -6594,7 +6835,18 @@ function K.camOverride(cf, dt)
     c.dLook = Vector2.new(0, 0)
     local k = 0.004886921905584123 * sens
     c.yaw = c.yaw - d.X * k
-    c.pitch = c.pitch + d.Y * k * inv
+    c.pitch = c.pitch - d.Y * k * inv
+    -- desktop mouse: the game reads GetMouseDelta itself in updateLook, which Controller.frozen skips, so it is read here
+    local lastType = K.UIS:GetLastInputType()
+    if not Input.mouseFree and lastType ~= Enum.UserInputType.Touch and lastType.Name:sub(1, 7) ~= "Gamepad" then
+        local md = K.UIS:GetMouseDelta()
+        if md.Magnitude > 0 then
+            local base = sens * 0.6 / 2 + 0.2
+            local km = math.rad(base * base * base * 8 * 0.15)
+            c.yaw = c.yaw - md.X * km
+            c.pitch = c.pitch - md.Y * km * inv
+        end
+    end
     local pl = Input.enabled and Input.padLook or nil
     if pl and pl.Magnitude > 0 then
         local kp = 4.537856055185257 * sens * dt
@@ -7876,6 +8128,11 @@ LuaUI.createToggle(SettingsTab, nil, "Hide All Buttons", "Makes every floating b
     K.btnHideSet(val)
 end)
 
+LuaUI.createToggle(SettingsTab, nil, "Hide Island Bar", "Removes the top bar (name, fps and ping, menu buttons) while the menu is closed. It comes back whenever the menu is open. Open the menu with the round M button.", false, function(val)
+    K.islandHidden = val
+    if K.islandApply then K.islandApply() end
+end)
+
 LuaUI.createButton(SettingsTab, "Customize Controls", function()
     K.ctlSet(not K.ctl.on)
     if K.ctl.on then
@@ -8176,7 +8433,7 @@ function K.boostTick(state)
     local wearing = chest ~= nil and chest.id == "elytra"
     if state.onGround then
         K.boostGround = K.boostGround + 1
-        if wearing and K.boostSwapBack and K.boostGround >= 10 and not state.gliding then
+        if wearing and K.boostSwapBack and K.boostGround >= 4 and not state.gliding then
             swapChestArmor(false, false)
         end
         return
@@ -8226,7 +8483,7 @@ LuaUI.createSlider(MainTab, nil, "Elytra Boost Speed (percent)", 100, 300, 100, 
     K.boostPct = val
 end, 5, "100 is the plain firework thrust, 1.5 blocks a tick. Above that adds extra forward speed along your camera while you glide, capped at 4 blocks a tick.")
 
-LuaUI.createToggle(MainTab, nil, "Boost Swaps Chestplate Back", "After about half a second on the ground, Elytra Boost puts your chestplate back on.", true, function(val)
+LuaUI.createToggle(MainTab, nil, "Boost Swaps Chestplate Back", "After a few ticks on the ground (about 0.2s), Elytra Boost puts your chestplate back on.", true, function(val)
     K.boostSwapBack = val
 end)
 
@@ -9556,7 +9813,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.walkTick or list[i] == K.aimTick or list[i] == K.governTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick or list[i] == K.instaWatch then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.walkTick or list[i] == K.aimTick or list[i] == K.governTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick or list[i] == K.instaWatch or list[i] == K.dtapWatch then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -9573,6 +9830,8 @@ unloadManeClient = function()
     _G.ManeAutoPotion = false
     espEnabled = false
     for player in pairs(activeESP) do removeESP(player) end
+    K.espDrawClear()
+    K.esp.box, K.esp.tracers = false, false
     for _, kb in ipairs(keybindData) do
         if kb.gui then kb.gui:Destroy() end
     end
