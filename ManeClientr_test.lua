@@ -75,6 +75,7 @@ local Cfg = {
     AutoEscapeWeb       = false,
     BreachSwap          = false,
     AuraWeapon          = "netherite_sword",
+    AuraRequireWeapon   = false,
     AntiKB              = false,
     XbowAntiKB          = true,
     SmartGapple         = false,
@@ -459,7 +460,7 @@ local function onPreTick(state)
 
     local falling = (state.fallDistance > Cfg.MaceMinFall) or Cfg.MaceFallSpoof
     if falling and not state.gliding then
-        local maceTarget = getClosestTarget(reach, 360)
+        local maceTarget = getClosestTarget(math.min(K.maceRange or reach, reach), 360)
         -- Dtap: Auto Mace and Dtap both on, a spear in the hotbar, the target not behind a shield (that is the stun slam job)
         if Cfg.AutoMace and K.dtapOn and not K.slam and Controller.tickCount - lastMaceSmashTick >= 6 then
             local spearSlot = K.getSpearSlot()
@@ -509,8 +510,12 @@ K.SHIELD_GAP_TICKS = 2
 K.slam = nil
 
 -- ticks until the feet reach the floor under you, falling with the game's own step: vy = (vy - GRAVITY) * DRAG_Y
--- how far from the target the elytra has to come off: reach plus the distance flown while the armor swap goes through
+-- how far from the target the elytra has to come off. K.elySwapDist, when set above 0, is used as-is; left at 0 it falls back
+-- to reach plus the distance flown while the armor swap goes through.
+K.elySwapDist = 0
+
 function K.swapDist(state, reach)
+    if K.elySwapDist > 0 then return K.elySwapDist end
     local speed = state.vel.Magnitude
     return math.max(reach + 4, reach + speed * 5)
 end
@@ -4531,6 +4536,8 @@ function K.ctlWire(btn, gui, cfg)
     end
     item.rz = mkHandle("CtlResize", "+", UDim2.new(1, 0, 1, 0))
     item.rt = mkHandle("CtlRotate", "R", UDim2.new(0.5, 0, 0, -18))
+    item.sh = mkHandle("CtlShape", "O", UDim2.new(0, 0, 1, 0))
+    item.shape = 1
 
     local function changed()
         if cfg.onChange then pcall(cfg.onChange, item) end
@@ -4557,9 +4564,22 @@ function K.ctlWire(btn, gui, cfg)
         item.rot = r
     end
 
+    function item.setShape(idx)
+        idx = ((idx - 1) % 3) + 1
+        item.shape = idx
+        local corner = btn:FindFirstChildOfClass("UICorner")
+        if corner then
+            if idx == 1 then corner.CornerRadius = UDim.new(0, 0)
+            elseif idx == 2 then corner.CornerRadius = UDim.new(0, 14)
+            else corner.CornerRadius = UDim.new(0.5, 0) end
+        end
+        item.sh.Text = (idx == 1 and "â¡") or (idx == 2 and "â¢") or "â"
+    end
+
     function item.setEdit(on)
         item.rz.Visible = on
         item.rt.Visible = on
+        item.sh.Visible = on
         if stroke then
             if on then
                 item.oldStroke = {stroke.Color, stroke.Thickness}
@@ -4590,6 +4610,12 @@ function K.ctlWire(btn, gui, cfg)
         end)
     end)
 
+    item.sh.InputBegan:Connect(function(i)
+        if not K.ctl.on or not K.ctlIsPtr(i) then return end
+        item.setShape(item.shape + 1)
+        changed()
+    end)
+
     local armed = false
     btn.InputBegan:Connect(function(i)
         if not K.ctlIsPtr(i) then return end
@@ -4613,6 +4639,7 @@ function K.ctlWire(btn, gui, cfg)
 
     if cfg.scale then item.setScale(cfg.scale, false) end
     if cfg.rot then item.setRot(cfg.rot) end
+    item.setShape(cfg.shape or 2)
     item.setEdit(K.ctl.on)
     table.insert(K.ctl.items, item)
     return item
@@ -4668,8 +4695,15 @@ function K.ctlBannerBuild()
     K.ctlBanner = gui
 end
 
+function K.ctlSync()
+    if K.ctlToggle then pcall(function() K.ctlToggle:Set(K.ctl.on) end) end
+end
+
 function K.ctlSet(on)
-    if K.ctl.on == on then return end
+    if K.ctl.on == on then
+        K.ctlSync()
+        return
+    end
     K.ctl.on = on
     local live = {}
     for _, it in ipairs(K.ctl.items) do
@@ -4679,6 +4713,7 @@ function K.ctlSet(on)
     for _, it in ipairs(live) do it.setEdit(on) end
     if not K.ctlBanner then K.ctlBannerBuild() end
     K.ctlBanner.Enabled = on
+    K.ctlSync()
     if not on and K.ctlSave then pcall(K.ctlSave) end
 end
 
@@ -4764,9 +4799,19 @@ LuaUI.createSlider(CombatTab, nil, "Dtap Spear Lead (blocks)", 2, 16, 8, "", fun
     K.DTAP_LEAD = val
 end, 1, "How far before mace reach the spear starts charging. The charge takes about 0.4s, so a bigger lead means it is ready when you arrive.")
 
+K.maceRange = Config.REACH
+
+LuaUI.createSlider(CombatTab, nil, "Mace Trigger Distance (blocks)", 1, 3, Config.REACH, "", function(val)
+    K.maceRange = val
+end, 0.25, "How close a target has to be before Auto Mace or Dtap smashes. Capped at your real reach.")
+
 LuaUI.createSlider(CombatTab, nil, "Dtap Gap (ticks)", 1, 6, 1, "", function(val)
     K.DTAP_GAP = math.floor(val)
 end, 1, "Ticks between the spear hit and the mace smash. 1 is fastest. Raise it if the mace hit lands weak right after the spear.")
+
+LuaUI.createSlider(CombatTab, nil, "Chestplate Swap Distance (blocks)", 0, 20, 0, "", function(val)
+    K.elySwapDist = val
+end, 1, "Distance to the target where Elytra Mace and Elytra Spear take the chestplate off. 0 works it out from your fall speed instead.")
 
 LuaUI.createToggle(CombatTab, nil, "Elytra Mace Button", "Shows the floating ELY MACE button. Look at a player and tap it to dive-attack them.", false, function(val)
     if elyGui then elyGui.Enabled = val end
@@ -4778,6 +4823,10 @@ LuaUI.createToggle(CombatTab, nil, "Kill Aura", "Swings at enemies in real reach
 end)
 
 LuaUI.newSection(SettingsTab, "Kill Aura")
+
+LuaUI.createToggle(SettingsTab, nil, "Only Swing With Weapon Equipped", "Kill Aura only swings while your hand already holds a sword, axe, spear, mace or trident. It never auto-equips one, so it does nothing while you hold anything else.", false, function(val)
+    Cfg.AuraRequireWeapon = val
+end)
 
 LuaUI.createToggle(SettingsTab, nil, "Crit Only", "Only swings when a real crit is available: airborne, falling and not sprinting.", false, function(val)
     Cfg.AuraCritOnly = val
@@ -7688,6 +7737,7 @@ function AURA.tick(state)
     local def = held and Items.def(held)
     local weapon = def and (def.kind == "sword" or def.kind == "axe" or def.kind == "spear" or def.kind == "mace" or def.kind == "trident")
     if not weapon then
+        if Cfg.AuraRequireWeapon then return end
         local near = AURA.enemyClose()
         if near then
             local sw = K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
@@ -8078,6 +8128,10 @@ end, false, true, "Opens the server player list. Tap a name to whitelist them, g
 -- Sword: stand next to them and swing every time the cooldown is full.
 K.farm = {on = false, ready = false, method = "Mace", range = 80, rise = 5, gap = 10, target = nil, phase = "idle", phaseTick = 0, smashTick = -100}
 
+-- the game's own "teleport" net event does exactly this to the state (pos, prev, zero velocity, zero fall), so this is the same
+-- shape of write the game makes on its own fall-reset teleports. What is not in the files is whether the server runs its own
+-- position check against your last reported spot: if it does, a jump this size still gets flagged there, and nothing done on
+-- the client can rule that out.
 function K.farmTp(state, pos)
     state.pos = pos
     state.prev = pos
@@ -8431,10 +8485,10 @@ end
 function K.btnResetPositions()
     for _, reg in pairs(K.floatReg) do
         if reg.def and reg.btn then reg.btn.Position = reg.def end
-        if reg.item then reg.item.setScale(1, false); reg.item.setRot(0) end
+        if reg.item then reg.item.setScale(1, false); reg.item.setRot(0); reg.item.setShape(2) end
     end
     potionFloatBtn.Position = UDim2.new(1, -260, 0.5, 0)
-    if K.potionItem then K.potionItem.setScale(1, false); K.potionItem.setRot(0) end
+    if K.potionItem then K.potionItem.setScale(1, false); K.potionItem.setRot(0); K.potionItem.setShape(2) end
     for _, kb in ipairs(keybindData) do
         kb.posXS, kb.posXO, kb.posYS, kb.posYO = nil, nil, nil, nil
         kb.scale, kb.rot = nil, nil
@@ -8508,12 +8562,13 @@ LuaUI.createToggle(SettingsTab, nil, "Hide Island Bar", "Removes the top bar (na
     if K.islandApply then K.islandApply() end
 end)
 
-LuaUI.createButton(SettingsTab, "Customize Controls", function()
-    K.ctlSet(not K.ctl.on)
-    if K.ctl.on then
-        notify("Customize Controls", "Drag to move, + to scale, R to rotate. Press DONE to save and lock.")
-    end
-end, false, true, "Unlocks every visible floating button: drag to move, + corner to scale, R handle to rotate. DONE saves the layout and pins all buttons again.", "settings")
+K.ctlToggle = LuaUI.createToggle(SettingsTab, nil, "Customize Controls", "Unlocks every visible floating button: drag to move, the + corner scales it, R rotates it, O cycles its shape between square, rounded and circle. Turning this off saves the layout and locks the buttons again.", false, function(val)
+    if K.ctl.syncing then return end
+    K.ctl.syncing = true
+    K.ctlSet(val)
+    if val then notify("Customize Controls", "Drag to move, + to scale, R to rotate, O to change shape.") end
+    K.ctl.syncing = false
+end)
 
 LuaUI.createButton(SettingsTab, "Reset All Buttons", function()
     K.btnResetPositions()
@@ -10571,7 +10626,7 @@ function K.autosaveCollect()
     for name, reg in pairs(K.floatReg) do
         local pos = reg.btn.Position
         data.pos[name] = {pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset}
-        if reg.item then data.xf[name] = {reg.item.scale, reg.item.rot} end
+        if reg.item then data.xf[name] = {reg.item.scale, reg.item.rot, reg.item.shape} end
     end
     if K.potionItem then
         local pp = potionFloatBtn.Position
@@ -10640,6 +10695,7 @@ function K.autosaveLoad()
         if reg and reg.item and type(x) == "table" and type(x[1]) == "number" and type(x[2]) == "number" then
             reg.item.setScale(x[1], false)
             reg.item.setRot(x[2])
+            if type(x[3]) == "number" then reg.item.setShape(x[3]) end
         end
     end
     local pb = data.potionBtn
